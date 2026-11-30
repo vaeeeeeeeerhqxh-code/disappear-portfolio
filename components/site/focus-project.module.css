@@ -1,0 +1,29 @@
+.card {
+  display: grid;
+  grid-template-columns: 138px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 1.75rem;
+  grid-column: 1 / -1;
+  position: relative;
+  overflow: hidden;
+  padding: 1.75rem 2rem 1.75rem 1rem;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: linear-gradient(110deg, #21271b, #151b15 60%, #17241f);
+}
+.instrument { width: 138px; }
+.ring { transform-origin: 120px 120px; animation: orbit 28s linear infinite; }
+.eyebrow { color: var(--brass); font-size: .8125rem; letter-spacing: .1em; }
+.copy h3 { font-family: var(--font-display); font-size: 2.75rem; line-height: 1.1; margin: .4rem 0 .6rem; }
+.copy p { color: var(--foreground); max-width: 29rem; font-size: 1rem; line-height: 1.65; }
+.details { display: block; color: var(--muted-foreground); font-size: .875rem; margin-top: .65rem; }
+.open { display: inline-flex; align-items: center; justify-content: center; min-height: 46px; padding: .8rem 1.15rem; border: 1px solid #62e3d34d; color: var(--teal); font-size: .9375rem; white-space: nowrap; transition: background .25s, border-color .25s; }
+.open:hover { background: #62e3d310; border-color: var(--teal); }
+:global(.motion-off) .ring { animation-play-state: paused; }
+@keyframes orbit { to { transform: rotate(360deg); } }
+@media (max-width: 700px) {
+  .card { grid-template-columns: 96px minmax(0, 1fr); padding: 1.4rem 1.25rem; gap: 1rem; }
+  .instrument { width: 96px; align-self: start; margin-top: 1.2rem; }
+  .copy h3 { font-size: 2.5rem; }
+  .open { grid-column: 1 / -1; justify-self: stretch; }
+}

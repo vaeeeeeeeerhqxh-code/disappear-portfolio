@@ -1,489 +1,324 @@
 'use client'
 
-import { useEffect, useRef, useState } from 'react'
-import { History, Pause, Play, RotateCcw } from 'lucide-react'
+import { useEffect, useId, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react'
+import { History, Pause, Play, RotateCcw, RotateCw } from 'lucide-react'
+import { advanceClockwork, CLOCKWORK_STEP, ClockworkHistory, createClockworkState, windClockwork } from '@/lib/clockwork-engine'
 import { useMotion } from './motion-provider'
 import { SectionHeading } from './section-heading'
+import styles from './clockwork-lab.module.css'
 
 type Mode = 'run' | 'pause' | 'rewind'
+type Engine = { sync: () => void; wind: (degrees: number) => void; reset: () => void }
+type GearSpec = { x: number; y: number; radius: number; teeth: number; phase: number }
+const GEARS: GearSpec[] = [
+  { x: 197, y: 177, radius: 66, teeth: 22, phase: 12.272727 },
+  { x: 435, y: 185, radius: 54, teeth: 18, phase: 15 },
+  { x: 205, y: 415, radius: 54, teeth: 18, phase: 15 },
+  { x: 452, y: 432, radius: 78, teeth: 26, phase: 3.461538 },
+]
+const CHANNELS = [
+  [197, 177, 281, 124, 359, 192, 320, 300],
+  [435, 185, 513, 294, 407, 345, 320, 300],
+  [205, 415, 139, 292, 235, 250, 320, 300],
+  [452, 432, 329, 496, 276, 397, 320, 300],
+]
+const DOTS_PER_CHANNEL = 9
 
-type Engine = {
-  sync: () => void
-  pulseAt: (x: number, y: number) => void
-  setAttractor: (point: { x: number; y: number } | null) => void
-  getAttractor: () => { x: number; y: number } | null
-  size: () => { w: number; h: number }
-  reset: () => void
+function gearPath(radius: number, teeth: number) {
+  const points: string[] = []
+  for (let i = 0; i < teeth; i++) {
+    for (const [fraction, r] of [[0, radius - 7], [.19, radius - 7], [.3, radius + 5], [.7, radius + 5], [.81, radius - 7]] as const) {
+      const angle = ((i + fraction) / teeth) * Math.PI * 2
+      const x = Math.round(Math.cos(angle) * r * 1000) / 1000
+      const y = Math.round(Math.sin(angle) * r * 1000) / 1000
+      points.push(`${x.toFixed(3)},${y.toFixed(3)}`)
+    }
+  }
+  return `M${points.join('L')}Z`
 }
 
-const HISTORY_LIMIT = 180
-const HISTORY_MIN = 15
-const TAP_DISTANCE = 10
-const TAP_TIME = 350
+function channelPoint(p: number[], t: number) {
+  const a = 1 - t
+  return [a ** 3 * p[0] + 3 * a * a * t * p[2] + 3 * a * t * t * p[4] + t ** 3 * p[6],
+    a ** 3 * p[1] + 3 * a * a * t * p[3] + 3 * a * t * t * p[5] + t ** 3 * p[7]]
+}
+
+function Gear({ spec, id, wheelRef, primary = false }: {
+  spec: GearSpec; id: string; wheelRef: (node: SVGGElement | null) => void; primary?: boolean
+}) {
+  const { x, y, radius, teeth } = spec
+  const spokes = primary ? 8 : 5
+  return (
+    <g transform={`translate(${x} ${y})`}>
+      <circle r={radius + 11} fill="#050b08" opacity=".75" filter={`url(#${id}-shadow)`} />
+      <g ref={wheelRef} className={styles.gear}>
+        <path d={gearPath(radius, teeth)} fill={`url(#${id}-brass)`} stroke="#b6a16b" strokeWidth=".8" />
+        <circle r={radius - 13} fill={`url(#${id}-well)`} stroke="#292c1d" strokeWidth="4" />
+        <circle r={radius - 17} fill="none" stroke="#a79154" strokeWidth=".65" opacity=".6" />
+        {Array.from({ length: spokes }, (_, i) => (
+          <g key={i} transform={`rotate(${i * (360 / spokes)})`}>
+            <path d={`M-5 -9 L-9 ${-radius + 17} L9 ${-radius + 17} L5 -9 Z`} fill={`url(#${id}-brass)`} stroke="#8b794a" strokeWidth=".7" />
+            <circle cy={-radius + 20} r="2.1" fill="#1d2318" stroke="#c3ad76" strokeWidth=".7" />
+          </g>
+        ))}
+        <circle r={primary ? 47 : 20} fill={`url(#${id}-brass)`} stroke="#d3bd84" strokeWidth=".6" />
+        <circle r={primary ? 39 : 13} fill="#17251c" stroke="#423d24" strokeWidth="3" />
+        <path d="M-5 0 H5 M0 -5 V5" stroke="#a89460" strokeWidth="1.5" />
+      </g>
+      {!primary && <circle r="4" fill="#a7e0cb" opacity=".8" />}
+    </g>
+  )
+}
 
 export function Lab() {
   const { motion } = useMotion()
+  const id = `chronolab-${useId().replace(/\W/g, '')}`
   const [mode, setMode] = useState<Mode>('run')
   const [hasHistory, setHasHistory] = useState(false)
-  const [keyboardActive, setKeyboardActive] = useState(false)
-
-  const fieldRef = useRef<HTMLDivElement>(null)
-  const canvasRef = useRef<HTMLCanvasElement>(null)
+  const stageRef = useRef<HTMLDivElement>(null)
+  const gearsRef = useRef<(SVGGElement | null)[]>([])
+  const windingRef = useRef<SVGGElement>(null)
+  const driveRef = useRef<SVGGElement | null>(null)
+  const crystalRef = useRef<SVGGElement>(null)
+  const haloRef = useRef<SVGCircleElement>(null)
+  const dotsRef = useRef<(SVGCircleElement | null)[]>([])
+  const energyFillRef = useRef<HTMLDivElement>(null)
+  const energyMeterRef = useRef<HTMLDivElement>(null)
+  const energyValueRef = useRef<HTMLSpanElement>(null)
   const engineRef = useRef<Engine | null>(null)
   const modeRef = useRef<Mode>(mode)
   const motionRef = useRef(motion)
-  const pointerRef = useRef<{ id: number; x: number; y: number; t: number; type: string } | null>(null)
+  const dragRef = useRef<{ pointer: number; angle: number } | null>(null)
 
   useEffect(() => {
     modeRef.current = mode
     motionRef.current = motion
+    if (!motion || mode !== 'run') dragRef.current = null
     engineRef.current?.sync()
   }, [mode, motion])
 
   useEffect(() => {
-    const canvas = canvasRef.current
-    const field = fieldRef.current
-    if (!canvas || !field) return
-    const ctx = canvas.getContext('2d')
-    if (!ctx) return
-
-    let w = 0
-    let h = 0
-    let dpr = 1
-    let count = 0
-    let pos = new Float32Array(0)
-    let prev = new Float32Array(0)
-    let vel = new Float32Array(0)
-    let r0 = new Float32Array(0)
-    let spin = new Float32Array(0)
-    let history: Float32Array[] = []
-    let pool: Float32Array[] = []
-    let frame = 0
+    const stage = stageRef.current
+    if (!stage) return
+    let state = createClockworkState()
+    const history = new ClockworkHistory()
     let raf = 0
     let last = 0
+    let accumulator = 0
     let visible = false
-    let attractor: { x: number; y: number } | null = null
-    let pulses: { x: number; y: number; t: number }[] = []
-    let historyFlag = false
+    let historyReady = false
+    let lastEnergy = -1
 
-    const flagHistory = (value: boolean) => {
-      if (value === historyFlag) return
-      historyFlag = value
-      setHasHistory(value)
+    const updateHistory = () => {
+      const ready = history.length >= 60
+      if (ready !== historyReady) { historyReady = ready; setHasHistory(ready) }
     }
-
-    const seed = () => {
-      count = w < 640 ? 360 : 900
-      pos = new Float32Array(count * 2)
-      prev = new Float32Array(count * 2)
-      vel = new Float32Array(count * 2)
-      r0 = new Float32Array(count)
-      spin = new Float32Array(count)
-      const base = Math.min(w, h)
-      const cx = w / 2
-      const cy = h / 2
-      for (let i = 0; i < count; i++) {
-        const r = base * (0.1 + Math.pow(Math.random(), 0.75) * 0.38)
-        const a = Math.random() * Math.PI * 2
-        pos[i * 2] = prev[i * 2] = cx + Math.cos(a) * r
-        pos[i * 2 + 1] = prev[i * 2 + 1] = cy + Math.sin(a) * r
-        r0[i] = r
-        spin[i] = 0.55 + Math.random() * 0.7
-      }
-      history.forEach((s) => pool.push(s))
-      history = []
-      pulses = []
-      flagHistory(false)
-    }
-
-    const step = (k: number) => {
-      const cx = w / 2
-      const cy = h / 2
-      const relax = Math.min(0.04 * k, 0.2)
-      for (let i = 0; i < count; i++) {
-        const ix = i * 2
-        const iy = ix + 1
-        const x = pos[ix]
-        const y = pos[iy]
-        const dx = x - cx
-        const dy = y - cy
-        const d = Math.hypot(dx, dy) || 1
-        const nx = dx / d
-        const ny = dy / d
-        const s = spin[i] * (1.1 + 70 / (d + 40))
-        const radial = (r0[i] - d) * 0.012
-        const tvx = -ny * s + nx * radial
-        const tvy = nx * s + ny * radial
-        let vx = vel[ix] + (tvx - vel[ix]) * relax
-        let vy = vel[iy] + (tvy - vel[iy]) * relax
-        if (attractor) {
-          const ax = attractor.x - x
-          const ay = attractor.y - y
-          const ad2 = ax * ax + ay * ay
-          const ad = Math.sqrt(ad2) || 1
-          const f = (2600 / (ad2 + 3600)) * k
-          vx += (ax / ad) * f
-          vy += (ay / ad) * f
+    const draw = () => {
+      driveRef.current?.setAttribute('transform', `rotate(${state.drive})`)
+      GEARS.forEach((gear, i) => gearsRef.current[i]?.setAttribute('transform', `rotate(${-state.drive * 36 / gear.teeth + gear.phase})`))
+      windingRef.current?.setAttribute('transform', `rotate(${state.winding} 320 300)`)
+      const pulse = Math.sin(state.time * 2.2) * .025
+      crystalRef.current?.setAttribute('transform', `translate(320 300) scale(${1 + pulse + state.energy * .045})`)
+      haloRef.current?.setAttribute('opacity', String(.32 + state.energy * .5 + pulse))
+      CHANNELS.forEach((channel, pathIndex) => {
+        for (let i = 0; i < DOTS_PER_CHANNEL; i++) {
+          const dot = dotsRef.current[pathIndex * DOTS_PER_CHANNEL + i]
+          if (!dot) continue
+          const t = (state.flow * (1 + pathIndex * .08) + i / DOTS_PER_CHANNEL) % 1
+          const [x, y] = channelPoint(channel, t)
+          dot.setAttribute('cx', String(x)); dot.setAttribute('cy', String(y))
+          dot.setAttribute('opacity', String(Math.sin(t * Math.PI) * (.35 + state.energy * .65)))
+          dot.setAttribute('r', String((i % 3 === 0 ? 2.2 : 1.15) + state.energy * .8))
         }
-        if (d < 10) {
-          vx += nx * 0.8
-          vy += ny * 0.8
-        }
-        vel[ix] = vx
-        vel[iy] = vy
-        prev[ix] = x
-        prev[iy] = y
-        pos[ix] = x + vx * k
-        pos[iy] = y + vy * k
+      })
+      const percent = Math.round(state.energy * 100)
+      if (percent !== lastEnergy) {
+        lastEnergy = percent
+        energyFillRef.current?.style.setProperty('transform', `scaleX(${state.energy})`)
+        energyMeterRef.current?.setAttribute('aria-valuenow', String(percent))
+        if (energyValueRef.current) energyValueRef.current.textContent = `${percent}%`
       }
     }
-
-    const record = () => {
-      frame++
-      if (frame % 2) return
-      let snap = pool.pop()
-      if (!snap || snap.length !== count * 4) snap = new Float32Array(count * 4)
-      snap.set(pos, 0)
-      snap.set(vel, count * 2)
-      history.push(snap)
-      if (history.length > HISTORY_LIMIT) {
-        const old = history.shift()
-        if (old) pool.push(old)
-      }
-      flagHistory(history.length >= HISTORY_MIN)
-    }
-
-    const rewindStep = () => {
-      const snap = history.pop()
-      if (!snap) {
-        modeRef.current = 'run'
-        setMode('run')
-        flagHistory(false)
-        return
-      }
-      prev.set(pos)
-      pos.set(snap.subarray(0, count * 2))
-      vel.set(snap.subarray(count * 2))
-      pool.push(snap)
-      if (history.length === 0) flagHistory(false)
-    }
-
-    const draw = (fade = true) => {
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
-      if (fade) {
-        ctx.globalCompositeOperation = 'destination-out'
-        ctx.fillStyle = 'rgba(0,0,0,0.16)'
-        ctx.fillRect(0, 0, w, h)
-      } else {
-        ctx.clearRect(0, 0, w, h)
-      }
-      ctx.globalCompositeOperation = 'source-over'
-
-      const rewinding = modeRef.current === 'rewind'
-      ctx.beginPath()
-      for (let i = 0; i < count; i++) {
-        ctx.moveTo(prev[i * 2], prev[i * 2 + 1])
-        ctx.lineTo(pos[i * 2], pos[i * 2 + 1])
-      }
-      ctx.lineWidth = 1
-      ctx.strokeStyle = rewinding ? 'rgba(98,227,211,0.3)' : 'rgba(192,154,92,0.34)'
-      ctx.stroke()
-
-      ctx.globalCompositeOperation = 'lighter'
-      ctx.fillStyle = 'rgba(98,227,211,0.78)'
-      ctx.beginPath()
-      for (let i = 0; i < count; i++) ctx.rect(pos[i * 2] - 0.8, pos[i * 2 + 1] - 0.8, 1.6, 1.6)
-      ctx.fill()
-
-      const cx = w / 2
-      const cy = h / 2
-      const glow = ctx.createRadialGradient(cx, cy, 0, cx, cy, 46)
-      glow.addColorStop(0, 'rgba(98,227,211,0.55)')
-      glow.addColorStop(0.35, 'rgba(98,227,211,0.14)')
-      glow.addColorStop(1, 'rgba(98,227,211,0)')
-      ctx.fillStyle = glow
-      ctx.fillRect(cx - 46, cy - 46, 92, 92)
-      ctx.globalCompositeOperation = 'source-over'
-      ctx.fillStyle = '#e8e1cc'
-      ctx.beginPath()
-      ctx.arc(cx, cy, 3, 0, Math.PI * 2)
-      ctx.fill()
-
-      for (const p of pulses) {
-        ctx.strokeStyle = `rgba(98,227,211,${(1 - p.t) * 0.7})`
-        ctx.lineWidth = 1.5
-        ctx.beginPath()
-        ctx.arc(p.x, p.y, 12 + p.t * 220, 0, Math.PI * 2)
-        ctx.stroke()
-      }
-
-      if (attractor) {
-        ctx.strokeStyle = 'rgba(192,154,92,0.8)'
-        ctx.lineWidth = 1
-        ctx.beginPath()
-        ctx.arc(attractor.x, attractor.y, 10, 0, Math.PI * 2)
-        ctx.stroke()
-      }
-    }
-
-    const shouldRun = () => motionRef.current && visible && !document.hidden && modeRef.current !== 'pause'
-
-    const tick = (t: number) => {
+    const running = () => motionRef.current && visible && !document.hidden && modeRef.current !== 'pause'
+    const tick = (now: number) => {
       raf = 0
-      if (!shouldRun()) return
-      const k = last ? Math.min((t - last) / 16.67, 2.5) : 1
-      last = t
-      if (modeRef.current === 'rewind') rewindStep()
-      else {
-        step(k)
-        record()
+      if (!running()) return
+      accumulator += last ? Math.min((now - last) / 1000, .05) : CLOCKWORK_STEP
+      last = now
+      while (accumulator >= CLOCKWORK_STEP) {
+        accumulator -= CLOCKWORK_STEP
+        if (modeRef.current === 'rewind') {
+          const previous = history.pop()
+          if (previous) state = previous
+          else { modeRef.current = 'run'; setMode('run'); accumulator = 0; break }
+        } else {
+          history.push(state)
+          advanceClockwork(state)
+        }
       }
-      pulses = pulses.filter((p) => (p.t += 0.018 * k) < 1)
+      updateHistory()
       draw()
       raf = requestAnimationFrame(tick)
     }
-
     const sync = () => {
-      if (shouldRun()) {
-        if (!raf) {
-          last = 0
-          raf = requestAnimationFrame(tick)
-        }
-      } else if (raf) {
-        cancelAnimationFrame(raf)
-        raf = 0
+      if (running()) {
+        if (!raf) { last = 0; accumulator = 0; raf = requestAnimationFrame(tick) }
+      } else {
+        cancelAnimationFrame(raf); raf = 0; last = 0; accumulator = 0
       }
     }
-
-    const resize = () => {
-      const rect = field.getBoundingClientRect()
-      const nw = Math.max(1, Math.round(rect.width))
-      const nh = Math.max(1, Math.round(rect.height))
-      if (nw === w && nh === h) return
-      const first = w === 0
-      const sx = nw / (w || nw)
-      const sy = nh / (h || nh)
-      w = nw
-      h = nh
-      dpr = Math.min(window.devicePixelRatio || 1, w < 640 ? 1.5 : 1.75)
-      canvas.width = Math.round(w * dpr)
-      canvas.height = Math.round(h * dpr)
-      canvas.style.width = `${w}px`
-      canvas.style.height = `${h}px`
-      attractor = null
-      if (first || count !== (w < 640 ? 360 : 900)) seed()
-      else {
-        for (let i = 0; i < count; i++) {
-          pos[i * 2] = prev[i * 2] = pos[i * 2] * sx
-          pos[i * 2 + 1] = prev[i * 2 + 1] = pos[i * 2 + 1] * sy
-          r0[i] *= Math.min(sx, sy)
-        }
-        history.forEach((s) => pool.push(s))
-        history = []
-        flagHistory(false)
-      }
-      draw(false)
-    }
-
-    const ro = new ResizeObserver(resize)
-    ro.observe(field)
-    resize()
-
-    const io = new IntersectionObserver(
-      ([entry]) => {
-        visible = entry.isIntersecting
-        sync()
-      },
-      { threshold: 0.05 },
-    )
-    io.observe(field)
-    document.addEventListener('visibilitychange', sync)
-
     engineRef.current = {
       sync,
-      pulseAt: (x, y) => {
-        pulses.push({ x, y, t: 0 })
-        for (let i = 0; i < count; i++) {
-          const dx = pos[i * 2] - x
-          const dy = pos[i * 2 + 1] - y
-          const d = Math.hypot(dx, dy) || 1
-          const mag = 9 * Math.exp(-d / 140)
-          vel[i * 2] += (dx / d) * mag
-          vel[i * 2 + 1] += (dy / d) * mag
-        }
-        if (!shouldRun()) draw(false)
+      wind: (degrees) => {
+        if (!motionRef.current || modeRef.current !== 'run' || !visible || document.hidden) return
+        windClockwork(state, degrees)
+        draw()
       },
-      setAttractor: (point) => {
-        attractor = point
-        if (!shouldRun()) draw(false)
-      },
-      getAttractor: () => attractor,
-      size: () => ({ w, h }),
       reset: () => {
-        seed()
-        attractor = null
-        draw(false)
+        state = createClockworkState(); history.clear(); updateHistory(); draw()
+        sync()
       },
     }
-
+    draw()
+    const observer = new IntersectionObserver(([entry]) => { visible = entry.isIntersecting; sync() }, { threshold: .04 })
+    observer.observe(stage)
+    document.addEventListener('visibilitychange', sync)
     return () => {
       cancelAnimationFrame(raf)
-      ro.disconnect()
-      io.disconnect()
+      observer.disconnect()
       document.removeEventListener('visibilitychange', sync)
       engineRef.current = null
     }
   }, [])
 
-  const local = (e: React.PointerEvent) => {
-    const rect = e.currentTarget.getBoundingClientRect()
-    return { x: e.clientX - rect.left, y: e.clientY - rect.top }
+  const pointerAngle = (e: PointerEvent<SVGCircleElement>) => {
+    const rect = stageRef.current!.getBoundingClientRect()
+    return Math.atan2((e.clientY - rect.top) * 630 / rect.height - 300, (e.clientX - rect.left) * 640 / rect.width - 320) * 180 / Math.PI
   }
-
-  const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    const p = local(e)
-    pointerRef.current = { id: e.pointerId, ...p, t: performance.now(), type: e.pointerType }
-    setKeyboardActive(false)
-    engineRef.current?.setAttractor(p)
+  const startWinding = (e: PointerEvent<SVGCircleElement>) => {
+    if (!motion || mode !== 'run' || (e.pointerType === 'mouse' && e.button !== 0)) return
+    if (e.pointerType === 'mouse') e.preventDefault()
+    e.currentTarget.setPointerCapture(e.pointerId)
+    dragRef.current = { pointer: e.pointerId, angle: pointerAngle(e) }
   }
-
-  const onPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.pointerType === 'mouse' || pointerRef.current?.id === e.pointerId) {
-      engineRef.current?.setAttractor(local(e))
-    }
+  const moveWinding = (e: PointerEvent<SVGCircleElement>) => {
+    const drag = dragRef.current
+    if (!drag || drag.pointer !== e.pointerId || !motion || mode !== 'run') return
+    const angle = pointerAngle(e)
+    const delta = ((angle - drag.angle + 540) % 360) - 180
+    drag.angle = angle
+    engineRef.current?.wind(delta)
   }
-
-  const onPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    const start = pointerRef.current
-    pointerRef.current = null
-    const p = local(e)
-    if (start && start.id === e.pointerId) {
-      const moved = Math.hypot(p.x - start.x, p.y - start.y)
-      if (moved < TAP_DISTANCE && performance.now() - start.t < TAP_TIME) engineRef.current?.pulseAt(p.x, p.y)
-    }
-    if (e.pointerType !== 'mouse') engineRef.current?.setAttractor(null)
-  }
-
-  const onPointerEnd = () => {
-    pointerRef.current = null
-    engineRef.current?.setAttractor(null)
-  }
-
-  const onKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    const engine = engineRef.current
-    if (!engine) return
-    const { w, h } = engine.size()
-    const current = engine.getAttractor() ?? { x: w / 2, y: h / 2 - Math.min(w, h) * 0.22 }
-    const delta = e.shiftKey ? 64 : 24
-    const moves: Record<string, [number, number]> = {
-      ArrowLeft: [-delta, 0],
-      ArrowRight: [delta, 0],
-      ArrowUp: [0, -delta],
-      ArrowDown: [0, delta],
-    }
-    if (e.key in moves) {
+  const stopWinding = () => { dragRef.current = null }
+  const keyboardWind = (e: KeyboardEvent<SVGCircleElement>) => {
+    if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Enter', ' '].includes(e.key)) {
       e.preventDefault()
-      const [dx, dy] = moves[e.key]
-      setKeyboardActive(true)
-      engine.setAttractor({
-        x: Math.min(w - 8, Math.max(8, current.x + dx)),
-        y: Math.min(h - 8, Math.max(8, current.y + dy)),
-      })
-    } else if (e.key === 'Enter' || e.key === ' ') {
-      e.preventDefault()
-      engine.pulseAt(current.x, current.y)
-    } else if (e.key === 'Escape') {
-      setKeyboardActive(false)
-      engine.setAttractor(null)
+      engineRef.current?.wind(e.key === 'ArrowLeft' || e.key === 'ArrowDown' ? -20 : 35)
     }
   }
-
-  const togglePause = () => setMode((m) => (m === 'pause' ? 'run' : 'pause'))
-  const toggleRewind = () => setMode((m) => (m === 'rewind' ? 'run' : 'rewind'))
+  const changeMode = (next: Mode) => {
+    if (!motion) return
+    modeRef.current = next; setMode(next); engineRef.current?.sync()
+  }
   const reset = () => {
-    setMode('run')
+    // A reset never changes the global switch or resumes a locally paused mechanism.
+    if (modeRef.current === 'rewind') { modeRef.current = 'run'; setMode('run') }
     engineRef.current?.reset()
   }
-
+  const canWind = motion && mode === 'run'
   const canRewind = motion && (hasHistory || mode === 'rewind')
-
-  let status = ''
-  if (!motion) status = 'Анимация выключена в шапке — поле остановлено. Включите её там, чтобы поток снова пошёл.'
-  else if (mode === 'rewind') status = 'Время идёт назад…'
-  else if (mode === 'pause') status = 'Поле на паузе.'
-  else if (!hasHistory) status = 'История ещё не накоплена — перемотка станет доступна через мгновение.'
-
-  const buttonClass =
-    'flex h-10 items-center gap-2 rounded-full border border-line px-4 text-sm text-foreground transition-colors hover:border-brass disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:border-line'
+  const status = !motion ? 'Анимация выключена. Включить её можно в шапке сайта.'
+    : mode === 'pause' ? 'Механизм остановлен. Время сохранено.'
+      : mode === 'rewind' ? 'Возвращаем прожитые секунды…'
+        : !hasHistory ? 'Механизм запоминает движение. Скоро можно будет вернуть время.'
+          : 'Можно вернуть последние секунды — вместе с каждым оборотом и импульсом энергии.'
 
   return (
     <section id="lab" data-reveal className="relative z-10 px-5 py-28 md:px-10 md:py-44">
-      <div className="mx-auto grid max-w-[90rem] md:grid-cols-12">
-        <div className="md:col-span-8 md:col-start-5">
+      <div className="mx-auto max-w-[90rem]">
+        <div className="mx-auto max-w-[70rem]">
           <SectionHeading numeral="IV" title="Лаборатория" />
-
-          <div className="reveal mb-6 flex flex-wrap items-baseline justify-between gap-x-6 gap-y-2" style={{ '--d': 3 } as React.CSSProperties}>
-            <h3 className="font-display text-3xl text-foreground md:text-4xl">Поле времени</h3>
-            <p id="lab-hint" className="text-sm text-muted-foreground md:text-base">
-              Притягивай частицы. Создавай импульсы. Возвращай время
-            </p>
+          <div className={`reveal ${styles.intro}`} style={{ '--d': 3 } as React.CSSProperties}>
+            <div><p className={styles.eyebrow}>Интерактивный эксперимент</p><h3 className={styles.title}>Механизм времени</h3></div>
+            <p className={styles.description}>Немного латуни, немного энергии.<br />И несколько секунд, которые можно вернуть.</p>
           </div>
-
           <div className="reveal" style={{ '--d': 5 } as React.CSSProperties}>
-            <div
-              ref={fieldRef}
-              tabIndex={0}
-              role="group"
-              aria-roledescription="интерактивное поле"
-              aria-label="Поле времени"
-              aria-describedby="lab-hint lab-keys"
-              onPointerDown={onPointerDown}
-              onPointerMove={onPointerMove}
-              onPointerUp={onPointerUp}
-              onPointerCancel={onPointerEnd}
-              onPointerLeave={onPointerEnd}
-              onKeyDown={onKeyDown}
-              onBlur={() => keyboardActive && (setKeyboardActive(false), engineRef.current?.setAttractor(null))}
-              className="lab-field relative h-[62svh] min-h-[380px] max-h-[680px] cursor-crosshair overflow-hidden rounded-sm border border-line"
-            >
-              <canvas ref={canvasRef} aria-hidden="true" className="absolute inset-0 block" />
-            </div>
-
-            <div className="mt-5 flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
-              <div className="space-y-1 text-xs text-muted-foreground">
-                <p id="lab-keys">С клавиатуры: стрелки двигают точку притяжения, Enter — импульс, Esc — отпустить.</p>
-                <p role="status" aria-live="polite" className="min-h-4 text-teal">
-                  {status}
-                </p>
+            <div className={styles.exhibit}>
+              <div ref={stageRef} className={styles.stage} data-disabled={!canWind}>
+                <svg className={styles.machine} viewBox="0 0 640 630" aria-label="Латунный механизм времени с заводным кольцом и светящимся ядром">
+                  <defs>
+                    <linearGradient id={`${id}-brass`} x1="0" y1="0" x2=".8" y2="1" gradientUnits="objectBoundingBox">
+                      <stop stopColor="#dcc58a" /><stop offset=".2" stopColor="#8d794a" /><stop offset=".45" stopColor="#514b30" /><stop offset=".7" stopColor="#b49c61" /><stop offset="1" stopColor="#343823" />
+                    </linearGradient>
+                    <linearGradient id={`${id}-rim`} x1=".2" y1="0" x2=".8" y2="1">
+                      <stop stopColor="#c5b078" /><stop offset=".17" stopColor="#3f422b" /><stop offset=".5" stopColor="#918057" /><stop offset=".75" stopColor="#292f21" /><stop offset="1" stopColor="#b4a272" />
+                    </linearGradient>
+                    <radialGradient id={`${id}-well`}><stop stopColor="#18291e" /><stop offset=".72" stopColor="#101d16" /><stop offset="1" stopColor="#090f0b" /></radialGradient>
+                    <radialGradient id={`${id}-halo`}><stop stopColor="#92f0d6" stopOpacity=".55" /><stop offset=".25" stopColor="#53bb9f" stopOpacity=".2" /><stop offset="1" stopColor="#53bb9f" stopOpacity="0" /></radialGradient>
+                    <linearGradient id={`${id}-glass`} x1="0" y1="0" x2="1" y2="1"><stop stopColor="#dafff0" /><stop offset=".45" stopColor="#7de8ce" /><stop offset="1" stopColor="#258d79" /></linearGradient>
+                    <filter id={`${id}-shadow`} x="-40%" y="-40%" width="180%" height="180%"><feGaussianBlur stdDeviation="7" /></filter>
+                    <filter id={`${id}-glow`} x="-80%" y="-80%" width="260%" height="260%"><feGaussianBlur stdDeviation="4" result="blur" /><feMerge><feMergeNode in="blur" /><feMergeNode in="SourceGraphic" /></feMerge></filter>
+                    <path id={`${id}-legend`} d="M87 300 A233 233 0 0 1 553 300" />
+                  </defs>
+                  <g aria-hidden="true">
+                    <ellipse cx="320" cy="585" rx="210" ry="12" fill="#030906" opacity=".7" filter={`url(#${id}-shadow)`} />
+                    <circle cx="320" cy="300" r="252" fill={`url(#${id}-well)`} stroke="#847449" strokeWidth="1" />
+                    <circle cx="320" cy="300" r="249" fill="none" stroke="#263424" strokeWidth="12" />
+                    <circle cx="320" cy="300" r="236" fill="none" stroke="#665c37" strokeWidth=".7" strokeDasharray="1 9" />
+                    <path d="M152 129 L488 471 M148 462 L484 136" stroke="#b49c6130" strokeWidth="17" />
+                    <path d="M152 129 L488 471 M148 462 L484 136" stroke="#171e14" strokeWidth="10" />
+                    <path d="M204 93 Q318 64 438 99 M86 286 Q58 375 137 466 M502 465 Q574 384 554 298" fill="none" stroke="#807246" strokeWidth="4" />
+                    <path d="M204 93 Q318 64 438 99 M86 286 Q58 375 137 466 M502 465 Q574 384 554 298" fill="none" stroke="#d7bc782b" strokeWidth="1" />
+                    {GEARS.map((gear, i) => <Gear key={i} spec={gear} id={id} wheelRef={(node) => { gearsRef.current[i] = node }} />)}
+                    <Gear spec={{ x: 320, y: 300, radius: 108, teeth: 36, phase: 0 }} id={id} primary wheelRef={(node) => { driveRef.current = node }} />
+                    {CHANNELS.map((channel, i) => <g key={i}>
+                      <path d={`M${channel[0]} ${channel[1]} C${channel.slice(2).join(' ')}`} fill="none" stroke="#030d09" strokeWidth="8" opacity=".8" />
+                      <path d={`M${channel[0]} ${channel[1]} C${channel.slice(2).join(' ')}`} fill="none" stroke="#62bd9e" strokeWidth="1.2" opacity=".28" />
+                      {Array.from({ length: DOTS_PER_CHANNEL }, (_, dot) => <circle key={dot} ref={(node) => { dotsRef.current[i * DOTS_PER_CHANNEL + dot] = node }} r="1.5" fill="#a9f8dc" />)}
+                    </g>)}
+                    <circle ref={haloRef} cx="320" cy="300" r="110" fill={`url(#${id}-halo)`} />
+                    <g transform="translate(320 300)">
+                      <circle r="68" fill="#07120d" stroke={`url(#${id}-brass)`} strokeWidth="6" />
+                      <circle r="58" fill="#12251d" stroke="#51745a" strokeWidth=".8" />
+                      {[0, 60, 120, 180, 240, 300].map((a) => <g key={a} transform={`rotate(${a})`}><path d="M-5 -69 L-4 -55 L4 -55 L5 -69" fill={`url(#${id}-brass)`} /><circle cy="-63" r="1.8" fill="#182318" /></g>)}
+                    </g>
+                    <g ref={crystalRef} transform="translate(320 300)" filter={`url(#${id}-glow)`}>
+                      <path d="M0 -36 L31 -18 L31 18 L0 36 L-31 18 L-31 -18 Z" fill="#255448" stroke="#b3f5df" strokeWidth=".8" />
+                      <path d="M0 -36 L31 -18 L0 0 L-31 -18 Z" fill={`url(#${id}-glass)`} />
+                      <path d="M-31 -18 L0 0 L0 36 L-31 18 Z" fill="#4db79c" opacity=".9" />
+                      <path d="M31 -18 L0 0 L0 36 L31 18 Z" fill="#1e7d6d" />
+                      <path d="M0 -36 V0 M-31 18 L0 0 L31 18 M0 0 V36" fill="none" stroke="#d3ffef" strokeWidth=".9" opacity=".85" />
+                      <circle r="3.5" fill="#d8ffea" />
+                    </g>
+                    <g ref={windingRef}>
+                      <circle cx="320" cy="300" r="269" fill="none" stroke="#030a06" strokeWidth="23" />
+                      <circle cx="320" cy="300" r="269" fill="none" stroke={`url(#${id}-rim)`} strokeWidth="17" />
+                      <circle cx="320" cy="300" r="278" fill="none" stroke="#c2b27b" strokeWidth=".8" opacity=".65" />
+                      <circle cx="320" cy="300" r="261" fill="none" stroke="#9c8a57" strokeWidth=".8" />
+                      {Array.from({ length: 90 }, (_, i) => <path key={i} d={`M320 ${i % 5 === 0 ? 24 : 28} V${i % 5 === 0 ? 41 : 35}`} transform={`rotate(${i * 4} 320 300)`} stroke={i % 5 === 0 ? '#c7b37b' : '#2e3927'} strokeWidth={i % 5 === 0 ? 1.5 : 1} />)}
+                      {[22, 142, 262].map((a) => <g key={a} transform={`rotate(${a} 320 300)`}><rect x="309" y="20" width="22" height="24" rx="3" fill={`url(#${id}-brass)`} stroke="#ccb983" strokeWidth=".8" /><path d="M314 26 H326 M314 31 H326 M314 36 H326" stroke="#36432c" strokeWidth="1.2" /></g>)}
+                    </g>
+                    <text className={styles.engraving}><textPath href={`#${id}-legend`} startOffset="50%" textAnchor="middle">ПОВЕРНИ КОЛЬЦО · ЗАПУСТИ ЭНЕРГИЮ</textPath></text>
+                    <path d="M298 606 H342 M320 599 V613" stroke="#aa9563" strokeWidth=".7" opacity=".7" />
+                  </g>
+                  <circle className={styles.windTarget} cx="320" cy="300" r="269" tabIndex={motion ? 0 : -1} role="button" aria-disabled={!canWind} aria-label="Заводное кольцо. Перетащите или нажмите стрелки, чтобы завести механизм" aria-describedby="clockwork-help clockwork-keys" onPointerDown={startWinding} onPointerMove={moveWinding} onPointerUp={stopWinding} onPointerCancel={stopWinding} onLostPointerCapture={stopWinding} onKeyDown={keyboardWind} />
+                </svg>
               </div>
-              <div className="flex flex-wrap gap-2" role="group" aria-label="Управление полем времени">
-                <button type="button" onClick={togglePause} disabled={!motion} className={buttonClass}>
-                  {mode === 'pause' ? (
-                    <Play className="size-3.5" aria-hidden="true" />
-                  ) : (
-                    <Pause className="size-3.5" aria-hidden="true" />
-                  )}
-                  {mode === 'pause' ? 'Продолжить' : 'Пауза'}
-                </button>
-                <button
-                  type="button"
-                  onClick={toggleRewind}
-                  disabled={!canRewind}
-                  aria-describedby={!canRewind && motion ? 'lab-no-history' : undefined}
-                  className={buttonClass}
-                >
-                  <History className="size-3.5" aria-hidden="true" />
-                  {mode === 'rewind' ? 'Остановить перемотку' : 'Назад во времени'}
-                </button>
-                <span id="lab-no-history" className="sr-only">
-                  История движения пока пуста
-                </span>
-                <button type="button" onClick={reset} className={buttonClass}>
-                  <RotateCcw className="size-3.5" aria-hidden="true" />
-                  Сбросить
-                </button>
+              <div className={styles.energy}>
+                <span>Запас хода</span>
+                <div ref={energyMeterRef} className={styles.energyTrack} role="meter" aria-label="Запас энергии механизма" aria-valuemin={0} aria-valuemax={100} aria-valuenow={42}><div ref={energyFillRef} className={styles.energyFill} /></div>
+                <span ref={energyValueRef} className={styles.energyValue} aria-hidden="true">42%</span>
               </div>
             </div>
+            <div className={styles.controls} role="group" aria-label="Управление механизмом времени">
+              <button type="button" className={`${styles.button} ${styles.primary}`} disabled={!canWind} onClick={() => engineRef.current?.wind(60)}><RotateCw size={15} aria-hidden="true" />Завести</button>
+              <button type="button" className={styles.button} disabled={!motion} onClick={() => changeMode(mode === 'pause' ? 'run' : 'pause')}>{mode === 'pause' ? <Play size={15} aria-hidden="true" /> : <Pause size={15} aria-hidden="true" />}{mode === 'pause' ? 'Продолжить' : 'Пауза'}</button>
+              <button type="button" className={`${styles.button} ${mode === 'rewind' ? styles.active : ''}`} disabled={!canRewind} aria-describedby={!hasHistory ? 'clockwork-status' : undefined} onClick={() => changeMode(mode === 'rewind' ? 'run' : 'rewind')}><History size={15} aria-hidden="true" />{mode === 'rewind' ? 'Остановить возврат' : 'Вернуть время'}</button>
+              <button type="button" className={styles.button} onClick={reset}><RotateCcw size={15} aria-hidden="true" />Сбросить</button>
+            </div>
+            <p id="clockwork-help" className={styles.help}>Вращай внешнее кольцо или нажми «Завести». Шестерни ускорятся, а ядро наполнится энергией.</p>
+            <p id="clockwork-status" role="status" aria-live="polite" className={styles.status}>{status}</p>
+            <p id="clockwork-keys" className={styles.keys}>Кольцо доступно с клавиатуры: Tab — выбрать, стрелки или Enter — повернуть.</p>
           </div>
         </div>
       </div>

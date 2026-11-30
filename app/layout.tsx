@@ -19,7 +19,7 @@ const sans = Manrope({
 export const metadata: Metadata = {
   title: 'disappear — студент и разработчик',
   description:
-    'Личный сайт Нурдаулета (disappear): студент и разработчик. Обо мне, навыки, интерактивная лаборатория «Поле времени», проекты и контакты.',
+    'Личный сайт Нурдаулета (disappear): студент и разработчик. Обо мне, навыки, лаборатория «Механизм времени», Focus, проекты и контакты.',
 }
 
 export const viewport: Viewport = {
@@ -33,7 +33,7 @@ export default function RootLayout({
   children: React.ReactNode
 }>) {
   return (
-    <html lang="ru" className={`${display.variable} ${sans.variable}`}>
+    <html lang="ru" data-scroll-behavior="smooth" className={`${display.variable} ${sans.variable}`}>
       <body className="antialiased">{children}</body>
     </html>
   )

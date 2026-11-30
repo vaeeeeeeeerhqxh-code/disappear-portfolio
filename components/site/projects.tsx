@@ -1,6 +1,7 @@
 import { ArrowUpRight } from 'lucide-react'
 import { PROJECTS } from '@/lib/content'
 import { SectionHeading } from './section-heading'
+import { FocusProject } from './focus-project'
 
 export function Projects() {
   return (
@@ -61,6 +62,7 @@ export function Projects() {
                 </a>
               </article>
             ))}
+            <FocusProject />
           </div>
         </div>
       </div>
