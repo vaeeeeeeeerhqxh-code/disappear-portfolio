@@ -62,6 +62,25 @@ export function Projects() {
               </article>
             ))}
           </div>
+
+          <a
+            href="https://vaeeeeeeeerhqxh-code.github.io/disappear-focus/"
+            className="reveal group mt-5 flex flex-col gap-5 rounded-sm border border-line bg-surface/70 p-6 backdrop-blur-sm transition-colors hover:border-teal/60 sm:flex-row sm:items-center md:p-8"
+            style={{ '--d': 3 + PROJECTS.length * 2 } as React.CSSProperties}
+          >
+            <span aria-hidden="true" className="focus-thumb relative h-20 w-12 shrink-0 rounded-full border border-line" />
+            <span className="flex-1">
+              <span className="mb-1 block text-xs uppercase tracking-[0.2em] text-brass">Мастерская · отдельное приложение</span>
+              <span className="block font-display text-3xl leading-none text-foreground">Focus</span>
+              <span className="mt-2 block text-sm leading-relaxed text-muted-foreground">
+                Таймер фокуса с задачами и историей. Пока ты работаешь, энергия собирается в сосуд — и разряжается в конце сессии.
+              </span>
+            </span>
+            <span className="inline-flex items-center gap-1.5 text-sm text-foreground group-hover:text-teal">
+              Открыть Focus
+              <ArrowUpRight className="size-4" aria-hidden="true" />
+            </span>
+          </a>
         </div>
       </div>
     </section>
